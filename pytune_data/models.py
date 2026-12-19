@@ -604,13 +604,37 @@ class DiagnosisSession(Model):
     status = fields.IntEnumField(DiagnosisSessionStatus, default=DiagnosisSessionStatus.CREATED)
     data = fields.JSONField(null=True)
 
+    uuid = fields.UUIDField(default=uuid4, unique=True)
+    reference = fields.JSONField(null=True)
+    schema_version = fields.SmallIntField(null=True)
+
     created_at = fields.DatetimeField(auto_now_add=True, timezone=True)
     updated_at = fields.DatetimeField(auto_now=True, timezone=True)
 
     class Meta:
         table = "diagnosis_session"
 
+class DiagnosisTuningProfile(Model):
+    id = fields.BigIntField(pk=True, generated=True)
+    session = fields.ForeignKeyField(
+        "models.DiagnosisSession",
+        related_name="tuning_profiles",
+        on_delete=fields.CASCADE,
+    )
+    schema_version = fields.SmallIntField(default=1)
+    computed_at = fields.DatetimeField(auto_now_add=True, timezone=True)
+    algorithm_name = fields.TextField()
+    algorithm_version = fields.TextField()
+    params_hash = fields.TextField()
+    quality_level = fields.TextField()
+    is_current = fields.BooleanField(default=True)
+    profile = fields.JSONField()
+
+    class Meta:
+        table = "diagnosis_tuning_profile"
+
 class DiagnosisNote(Model):
+    # take et is_active sont gérés par le déclencheur diagnosis_note_assign_take (migration 20261220)
     id = fields.IntField(pk=True)
 
     session = fields.ForeignKeyField(
@@ -618,6 +642,19 @@ class DiagnosisNote(Model):
         related_name="notes",
         on_delete=fields.CASCADE,
     )
+
+    take = fields.SmallIntField(default=1)
+    is_active = fields.BooleanField(default=True)
+    schema_version = fields.SmallIntField(null=True)
+    captured_at = fields.DatetimeField(null=True, timezone=True)
+    reference = fields.JSONField(null=True)
+    expected_freq_hz = fields.FloatField(null=True)
+    b_fit = fields.JSONField(null=True)
+    partials_v1 = fields.JSONField(null=True)
+    analysis_version = fields.TextField(null=True)
+    engine = fields.TextField(null=True)
+    mic_stream_id = fields.TextField(null=True)
+    debug = fields.JSONField(null=True)
 
     # --- Info de base ---
     note_name = fields.CharField(max_length=16)
