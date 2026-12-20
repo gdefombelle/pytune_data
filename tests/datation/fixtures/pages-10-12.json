@@ -1,0 +1,10 @@
+{
+  "model": "synthetic",
+  "reader_name": "test",
+  "pages": [
+    {"index": 0, "markdown": "DUPLINA\n3\n4", "blocks": []},
+    {"index": 1, "markdown": "SÉLÉNIA ★\n\nCÉRILON, CÉRILAN, CÉRILEN, Est. late 1872.\n\nOLVÉRA, Citébleue, Est. 1871.\n\nOLVÉRA, Citéverte, Est. 1875.\n\nZÉLUNE, Made by the Nobody.\n\nPÉRAN &amp; LYS, Made by Néravie.\n\nNUVÉLO, See Olvéra.\n\n10", "blocks": []},
+    {"index": 2, "markdown": "MÉRIVO, See Néravie or Sélénia.\n\nVALLINO, See Sélénia for serial numbers.\n\nAURILIS, Pianos were made by Péran & Lys.\n\nVIRALTO, Out of business in 1917.\n\n| 2001 is estimated | Other | Uprights |\n\n11", "blocks": []},
+    {"index": 3, "markdown": "ARVÉLIS, PONDO & CO., Est. 1756.\n\nJUNOVA, Name used by Junova.", "blocks": []}
+  ]
+}

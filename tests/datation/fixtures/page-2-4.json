@@ -1,0 +1,16 @@
+{
+  "model": "synthetic",
+  "reader_name": "test",
+  "pages": [
+    {
+      "index": 0,
+      "markdown": "SÉLÉNIA PIANO CO., N. Y., Est. about 1843. Discontinued after 1911.\n\n| 1843-0013 | 1844-53 | Grand Pianos |\n| --- | --- | --- |\n| 1845-68 | 1846-N.A. | 1847- |\n\n(Listing continued on next page)\n\n2",
+      "blocks": []
+    },
+    {
+      "index": 1,
+      "markdown": "1848-91 1849-103 1850-130\n\nNÉRAVIE ★, Name used by Sélénia.\n\n<table><tr><th>Last Number</th><td>1851-021</td></tr>\n<tr><td>1852-019 Sq.</td><td>1853-1020-04</td></tr></table>\n\nLUMIVARD, See Sélénia.\n\nMIRELUNE, See Néravie for additional serial numbers.\n\n3\n\n✦ VÉNARO, L. T., Established here in 1827. Closed in 1893.\n\nORBEL *\n\nLIRONA •\n\nTÉRAVAL ♦\n\nBELVANE ☆\n\n# © Copyright Notice ©\n\nFICTIVE NOTICE, This paragraph is not a maker.\n\n4",
+      "blocks": []
+    }
+  ]
+}
