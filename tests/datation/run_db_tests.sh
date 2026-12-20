@@ -430,3 +430,12 @@ echo 'D01 PostgreSQL OK'
 echo 'D02 PostgreSQL OK'
 echo 'D03 PostgreSQL OK'
 echo 'D04 PostgreSQL OK'
+
+# D05 réutilise le conteneur isolé après les vérifications de rollback.
+actor=postgres
+for step in "$migration" "$facts_migration" "$serial_migration" "$merge_migration"; do
+    script "$step/01_migrate.sql"
+done
+script tests/datation/fixture_visibility.sql
+uv run --package pytune_data python tests/datation/db_d05.py "$container"
+echo 'D05 PostgreSQL OK'
