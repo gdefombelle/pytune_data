@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from tools.datation.normalize import display_name, match_key, similar
+from tools.datation.normalize import display_name, match_key, match_words, similar, surname
 from tools.datation.ref_parse import parse
 from tools.datation.ref_plan import plan_import
 from tools.datation.ref_sql import generate
@@ -158,7 +158,10 @@ def test_repeatable_and_factual(tmp_path):
         return {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
     first = run()
     assert first == run()
-    assert len([name for name in first if name.startswith("review_")]) == 4
+    assert {name for name in first if name.startswith("review_")} == {
+        "review_excluded.csv", "review_homonyms.csv", "review_matches.csv",
+        "review_names.csv", "review_relations.csv",
+    }
     sql = first["import_ref_manufacturers.sql"].decode()
     for excluded in ("1843-0013", "location_raw", "serial_tables", "FICTIVE NOTICE", "Name used by"):
         assert excluded not in sql
@@ -240,15 +243,19 @@ def test_markdown_and_ocr_continuations(tmp_path):
     assert last["pages"] == ["29"] and not last["serial_tables"]
 
 
-@pytest.mark.parametrize("name", ["SELENOR", "SELENORA"])
-def test_white_label_stays_out_of_existing_rows(tmp_path, name):
+@pytest.mark.parametrize("name,existing,reason,blocks", [
+    ("SELENOR", "Sélénor", "marque_blanche_vs_existant", "oui"),
+    ("VARELLE", "Varel", "marque_blanche_similaire", "non"),
+])
+def test_white_label_stays_out_of_existing_rows(tmp_path, name, existing, reason, blocks):
     _ocr_file(tmp_path, "page-7.json", f"{name} ★\nTÉLARO\n7")
     parse(tmp_path, tmp_path)
-    plan = _plan(tmp_path, "12,Sélénor,Selenor,,0\n")
+    plan = _plan(tmp_path, f"12,{existing},{existing},,0\n")
     assert not plan["update"]
-    assert [row["company"] for row in plan["insert"]] == ["Télaro"]
+    expected = ["Télaro"] if blocks == "oui" else [name.title(), "Télaro"]
+    assert [row["company"] for row in plan["insert"]] == expected
     review, = _reviews(tmp_path, "matches")
-    assert review["existing_id"] == "12" and review["reason"] == "marque_blanche_vs_existant"
+    assert (review["existing_id"], review["reason"], review["bloque"]) == ("12", reason, blocks)
 
 
 def test_white_label_redirect_does_not_create_alias_for_existing_name(tmp_path):
@@ -301,6 +308,103 @@ def test_surname_and_reduced_similarity_reviews(tmp_path):
     assert float(reviews[-1]["score"]) == pytest.approx(.8)
     assert not plan["update"]
     assert {row["company"] for row in plan["insert"]} == {"Avélon & Son", "Lyna & Sons"}
+
+
+@pytest.mark.parametrize("heading,existing,blocks", [
+    ("PRADEL", "Lucien Pradel", True),
+    ("PRADEL, LOUIS", "L. Pradel", True),
+    ("PRADEL, M.", "L. Pradel", False),
+    ("PRADEL PIANO & ORGAN CO.", "L. Pradel", False),
+])
+def test_surname_needs_a_bare_surname_or_matching_initial(tmp_path, heading, existing, blocks):
+    _ocr_file(tmp_path, "page-7.json", f"{heading}\n7")
+    parse(tmp_path, tmp_path)
+    plan = _plan(tmp_path, f"12,{existing},{existing},,0\n")
+    assert not plan["update"]
+    reviews = _reviews(tmp_path, "matches")
+    if blocks:
+        review, = reviews
+        assert review["reason"] == "meme_nom_de_famille" and review["bloque"] == "oui"
+        assert not plan["insert"]
+    else:
+        assert not reviews
+        assert len(plan["insert"]) == 1
+
+
+def test_instrument_terms_cannot_be_surnames(tmp_path):
+    _ocr_file(tmp_path, "page-7.json", "ALVINE ORGAN\nBÉRION ORGAN\nCALVEAU ORGAN\n7")
+    parse(tmp_path, tmp_path)
+    plan = _plan(tmp_path, "12,Sélénor Piano & Organ Company,Selenor Piano & Organ Company,,0\n")
+    assert not _reviews(tmp_path, "matches")
+    assert not plan["insert"] and not plan["update"]
+    assert len(_reviews(tmp_path, "excluded")) == 3
+    assert surname(match_words("Sélénor Piano & Organ Company")) == "selenor"
+    assert surname(match_words("American Electric Organ Company")) is None
+    assert match_key("Sélénor Piano & Organ Company") == "selenorpianoandorgan"
+
+
+@pytest.mark.parametrize("heading,motif", [
+    ("TAVEL REED ORGAN CO.", "orgue"),
+    ("TAVEL ORGELBAU", "orgue"),
+    ("TAVEL HARMONIUMS", "orgue"),
+    ("TAVEL MELODEONS", "orgue"),
+    ("TAVEL HARPSICHORDS", "clavecin"),
+    ("TAVEL CLAVICHORD", "clavecin"),
+    ("TAVEL VIRGINALS", "clavecin"),
+    ("TAVEL ORCHESTRIONS", "orchestrion"),
+])
+def test_excluded_instruments_mark_serial_tables_and_existing_matches(tmp_path, heading, motif):
+    _ocr_file(tmp_path, "page-7.json", f"{heading}\n| 1843-0013 |\n7")
+    parse(tmp_path, tmp_path)
+    entry = json.loads((tmp_path / "ref_2017_entries.jsonl").read_text())
+    assert entry["excluded"] == motif
+    table, = entry["serial_tables"]
+    assert table["excluded"] == motif and table["cells"][0]["serial"] == "0013"
+    plan = _plan(tmp_path, f"12,{heading},{heading},,0\n")
+    assert not any(plan[key] for key in ("insert", "update", "alias", "made_by"))
+    direct, existing = _reviews(tmp_path, "excluded")
+    assert list(direct) == ["entry_id", "display_name", "motif", "extrait"]
+    assert direct["motif"] == motif and direct["extrait"].startswith("nom : ")
+    assert existing["motif"] == f"{motif}_existant" and existing["extrait"].startswith("Fiche 12")
+
+
+def test_mixed_and_piano_instruments_stay_eligible(tmp_path):
+    _ocr_file(tmp_path, "page-7.json", "VAREL PIANO & ORGAN CO.\n"
+              "AMBRE, The workshop made pianos and organs.\n"
+              "BÉRINE HARPSICHORD & SPINET\nCALVEL FORTÉPIANO\n"
+              "DORNÉ, The workshop made only orchestrions.\n| 1840-21 |\n7")
+    parse(tmp_path, tmp_path)
+    plan = _plan(tmp_path)
+    assert {row["company"] for row in plan["insert"]} == {
+        "Varel Piano & Organ Co.", "Ambre", "Bérine Harpsichord & Spinet", "Calvel Fortépiano",
+    }
+    excluded, = _reviews(tmp_path, "excluded")
+    assert (excluded["display_name"], excluded["motif"], excluded["extrait"]) == (
+        "Dorné", "orchestrion", "texte : orchestrions",
+    )
+
+
+def test_excludes_organ_targets_and_keeps_other_relations(tmp_path):
+    _ocr_file(tmp_path, "page-7.json", "NÉRAVIE ★ made by Sélénor Organ Co.\n| 1840-21 |\n"
+              "ALVINE, See Bélion.\nBÉLION, See Sélénor Organ Co.\n"
+              "CÉRILON, See Sélénor Organ Co. or Varel Piano & Organ Co.\n"
+              "DORVAN, Made by Sélénor Organ Co. or Varel Piano & Organ Co.\n"
+              "ESVAR, See Sélénor Organ Co. for serial numbers.\n"
+              "SÉLÉNOR ORGAN CO.\nVAREL PIANO & ORGAN CO.\n7")
+    parse(tmp_path, tmp_path)
+    lines = (tmp_path / "ref_2017_entries.jsonl").read_text().splitlines()
+    records = {row["display_name"]: row for row in map(json.loads, lines)}
+    assert records["Néravie"]["serial_tables"][0]["excluded"] == "orgue"
+    plan = _plan(tmp_path)
+    assert {row["company"] for row in plan["insert"]} == {"Dorvan", "Esvar", "Varel Piano & Organ Co."}
+    assert [row["alias"] for row in plan["alias"]] == ["Cérilon"]
+    varel = next(row["source_key"] for row in plan["insert"] if row["company"].startswith("Varel"))
+    relation, = plan["made_by"]
+    assert relation["target"] == varel
+    assert next(row for row in plan["insert"] if row["company"] == "Esvar")["serials_see"] == []
+    assert {row["display_name"]: row["motif"] for row in _reviews(tmp_path, "excluded")} == {
+        "Néravie": "orgue_cible", "Alvine": "orgue_cible", "Bélion": "orgue_cible", "Sélénor Organ Co.": "orgue",
+    }
 
 
 def test_truncated_names_are_only_reviewed(tmp_path):
