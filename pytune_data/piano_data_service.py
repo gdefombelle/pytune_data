@@ -19,9 +19,32 @@ from pytune_data.models import PianoCategoryEnum
 
 
 
+PUBLIC_ORIGINS = ("llm", "ref_2017")
+
+# Garder un seul fabricant visible par nom avant le classement global.
+# La ligne composite permet de renvoyer m.* sans les colonnes de tri.
+_MANUFACTURER_SEARCH = """
+    FROM (
+        SELECT DISTINCT ON (m.normalized_name)
+               m AS brand, similarity(m.normalized_name, $1) AS score,
+               m.originated_by IS NOT DISTINCT FROM 'ref_2017' AS is_ref,
+               EXISTS (
+                   SELECT 1 FROM manufacturer_serial_numbers s
+                   WHERE s.manufacturer_id = m.id
+               ) AS has_serials
+        FROM manufacturer m
+        WHERE m.normalized_name % $1
+          AND (m.originated_by IS NULL OR m.originated_by = $2 OR m.originated_by = ANY($3))
+        ORDER BY m.normalized_name, is_ref, has_serials DESC, m.id
+    ) AS matches
+    ORDER BY score DESC, is_ref, has_serials DESC, (brand).id
+    LIMIT 10
+"""
+
+
 async def get_all_normalized_brands() -> List[str]:
     """
-    Retourne la liste de toutes les marques de piano connues,
+    Retourne les marques hors ref_2017 pour le contexte des agents,
     sous forme de noms normalisés, sans doublons ni valeurs nulles.
     """
     await init()
@@ -32,6 +55,7 @@ async def get_all_normalized_brands() -> List[str]:
         SELECT DISTINCT normalized_name
         FROM manufacturer
         WHERE normalized_name IS NOT NULL
+          AND originated_by IS DISTINCT FROM 'ref_2017'
         ORDER BY normalized_name ASC
         """
     )
@@ -52,16 +76,9 @@ async def search_manufacturer(query: str, email: str):
     normalized_query = unidecode(query)
     await init()
 
-    # Construction de la requête SQL avec la condition demandée
     manufacturers = await Tortoise.get_connection("default").execute_query(
-        """
-        SELECT * 
-        FROM manufacturer
-        WHERE normalized_name % $1
-        AND (originated_by IS NULL OR originated_by = $2 OR originated_by = "llm")
-        LIMIT 10
-        """, 
-        [normalized_query, email]
+        "SELECT (brand).* " + _MANUFACTURER_SEARCH,
+        [normalized_query, email, list(PUBLIC_ORIGINS)],
     )
 
     return manufacturers[1]
@@ -71,15 +88,12 @@ async def search_manufacturer_full(query: str, email: Optional[str]) -> List[Dic
     normalized_query = unidecode(query).lower()
 
     sql = """
-    SELECT id, company, normalized_name, place, country,
-           similarity(normalized_name, $1) AS score
-    FROM manufacturer
-    WHERE normalized_name % $1
-    AND (originated_by IS NULL OR originated_by = $2 OR originated_by ='llm')
-    ORDER BY score DESC
-    LIMIT 10
-    """
-    rows = await Tortoise.get_connection("default").execute_query(sql, [normalized_query, email])
+    SELECT (brand).id, (brand).company, (brand).normalized_name,
+           (brand).place, (brand).country, score
+    """ + _MANUFACTURER_SEARCH
+    rows = await Tortoise.get_connection("default").execute_query(
+        sql, [normalized_query, email, list(PUBLIC_ORIGINS)]
+    )
     manufacturers = rows[1]
 
     return [
