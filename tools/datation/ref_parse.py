@@ -1,12 +1,12 @@
 """Lecture hors ligne des fichiers OCR, par page imprimée puis par entrée."""
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 import html
 import json
 from pathlib import Path
 import re
 
-from .normalize import display_name, is_truncated_name, match_key, needs_review
+from .normalize import display_name, instrument_scope, is_truncated_name, match_key, needs_review
 
 _STATES = set(
     "AL AK AZ AR CA CO CT DE FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM "
@@ -72,6 +72,8 @@ def _relations(text: str):
     result = {"see": [], "made_by": [], "serials_see": []}
     pure = True
     last = 0
+    narrative = []
+    narrative_start = 0
     for hit in _REL.finditer(text):
         if hit.start() < last:
             continue
@@ -89,6 +91,8 @@ def _relations(text: str):
         phrase = text[hit.end():end.start() if end else last]
         kind = "see" if hit[1].lower() == "see" else "made_by"
         if kind == "see" and _BOOK_REF.search(phrase):
+            narrative.append(text[narrative_start:hit.end()])
+            narrative_start = hit.end() + len(phrase)
             pure = False
             continue
         if kind == "see" and _SERIAL_REF.search(phrase):
@@ -100,6 +104,9 @@ def _relations(text: str):
             if place is None or place[0].isupper() or place.isdecimal():
                 phrase = phrase[:stop.start()]
                 break
+        # Le nom d'une cible n'indique pas quels instruments fabrique l'entrée courante.
+        narrative.append(text[narrative_start:hit.end()])
+        narrative_start = hit.end() + len(phrase)
         target = phrase.strip(" .;,")
         items = re.split(r"\s+(?:or|and)\s+", target, flags=re.I)
         if not all(item and item[0].isupper() for item in items):
@@ -109,7 +116,8 @@ def _relations(text: str):
             if item and item not in result[kind]:
                 result[kind].append(item)
     result["is_redirect"] = bool(pure and result["see"] and not text[last:].strip(" .;,"))
-    return result
+    narrative.append(text[narrative_start:])
+    return result, " ".join(narrative)
 
 
 def _finish(entry):
@@ -121,10 +129,46 @@ def _finish(entry):
     entry["founded_year"] = _year(_FOUND, text, entry["flags"], "founded_year", r"\b(?:est\.|established\b)")
     entry["closed_year"] = _year(_CLOSED, text, entry["flags"], "closed_year",
                                  r"\b(?:discontinued|closed|liquidated|out of business|stopped)\b")
-    entry.update(_relations(text))
+    relations, narrative = _relations(text)
+    entry.update(relations)
+    scope = instrument_scope(entry["display_name"], entry["segments"], narrative)
+    if scope:
+        entry["instrument_scope"] = scope
     if entry["serial_tables"]:
         entry["is_redirect"] = False
     return entry
+
+
+def instrument_exclusions(entries):
+    """Classe les entrées et les clés dont toutes les cibles connues sont exclues."""
+    by_key = defaultdict(list)
+    excluded = {}
+    references = {}
+    for entry in entries:
+        ref = entry["entry_id"]
+        name = entry["display_name"]
+        by_key[match_key(name)].append(entry)
+        scope = entry.get("instrument_scope") or instrument_scope(name, entry["segments"])
+        if scope and not scope["mixte"]:
+            excluded[ref] = (scope["motif"], f'{scope["source"]} : {scope["extrait"]}')
+        elif entry["is_white_label"] or entry["is_redirect"]:
+            keys = [match_key(target) for field in ("see", "made_by", "serials_see")
+                    for target in entry[field]]
+            if keys:
+                references[ref] = keys
+
+    while True:
+        excluded_keys = {key: rows[0] for key, rows in by_key.items()
+                         if all(row["entry_id"] in excluded for row in rows)}
+        propagated = {}
+        for ref, keys in references.items():
+            if ref not in excluded and all(key in excluded_keys for key in keys):
+                target = excluded_keys[keys[0]]
+                motif, _ = excluded[target["entry_id"]]
+                propagated[ref] = (motif.removesuffix("_cible") + "_cible", target["display_name"])
+        if not propagated:
+            return excluded, excluded_keys
+        excluded.update(propagated)
 
 
 def _printed(markdown, fallback):
@@ -200,6 +244,7 @@ def parse(src: Path, out: Path):
     out.mkdir(parents=True, exist_ok=True)
     entry = None
     in_table = False
+    records = []
     with (out / "ref_2017_entries.jsonl").open("w", encoding="utf-8") as stream:
         def emit():
             record = _finish(entry)
@@ -209,7 +254,7 @@ def parse(src: Path, out: Path):
             report["redirects"] += record["is_redirect"]
             report["entries_with_tables"] += bool(record["serial_tables"])
             report["name_reviews"] += bool({"name_review", "tronque"}.intersection(record["flags"]))
-            stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+            records.append(record)
 
         for file in files:
             for index, page in enumerate(json.loads(file.read_text(encoding="utf-8"))["pages"]):
@@ -274,6 +319,14 @@ def parse(src: Path, out: Path):
                     entry = None
         if entry:
             emit()
+        excluded, _ = instrument_exclusions(records)
+        for record in records:
+            if record["entry_id"] in excluded:
+                motif, _ = excluded[record["entry_id"]]
+                record["excluded"] = motif.removesuffix("_cible")
+                for table in record["serial_tables"]:
+                    table["excluded"] = record["excluded"]
+            stream.write(json.dumps(record, ensure_ascii=False) + "\n")
     if seen:
         printed = {int(number) for number in seen}
         report["missing_pages"] = [page for page in range(min(printed), max(printed) + 1)

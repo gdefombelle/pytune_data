@@ -24,6 +24,12 @@ _SURNAME_IGNORED = _FAMILY_WORDS | set(
     "instrument instruments american automatic electric art apartment studio the de von van la le".split()
 )
 _TRUNCATED_NAME = re.compile(r"(?:[&,/\-]|\b(?:and|de|the))$", re.I)
+_OTHER_INSTRUMENT = re.compile(
+    r"\b(?:(?P<orgue>(?:reed\s+)?organs?|orgel\w*|harmoniums?|melodeons?)"
+    r"|(?P<clavecin>harpsichords?|clavichords?|virginals?)|(?P<orchestrion>orchestrions?))\b",
+    re.I,
+)
+_PIANO = re.compile(r"\b(?:piano(?:forte)?s?|spinets?|grands?|uprights?|player)\b", re.I)
 
 
 def _personal(segment: str) -> bool:
@@ -96,3 +102,14 @@ def is_truncated_name(name: str) -> bool:
 def similar(a: str, b: str) -> float:
     """Les deux arguments sont des clés déjà calculées."""
     return fuzz.ratio(a, b) / 100
+
+
+def instrument_scope(name: str, segments: list[str], text: str = "") -> dict | None:
+    heading = " ".join((name, *segments))
+    named = _OTHER_INSTRUMENT.search(heading)
+    instrument = named or _OTHER_INSTRUMENT.search(text)
+    if not instrument:
+        return None
+    piano = _PIANO.search(heading) or _PIANO.search(text)
+    return dict(motif=instrument.lastgroup, source="nom" if named else "texte",
+                extrait=instrument[0], mixte=bool(piano))

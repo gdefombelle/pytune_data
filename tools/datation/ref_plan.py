@@ -13,6 +13,7 @@ from unidecode import unidecode
 from .normalize import (
     display_name, given_initial, is_truncated_name, match_key, match_words, similar, similarity_key, surname,
 )
+from .ref_parse import instrument_exclusions
 
 BASIC = ("id", "company", "originated_by", "status")
 FULL = ("id", "company", "place", "country", "years_active", "notes", "status", "originated_by")
@@ -21,6 +22,7 @@ REVIEWS = {
     "homonyms": ("entry_id", "match_key", "company", "location_raw", "reason"),
     "matches": ("entry_id", "match_key", "existing_id", "existing_company", "score", "reason", "entry_ids", "bloque"),
     "relations": ("entry_id", "kind", "target", "reason"),
+    "excluded": ("entry_id", "display_name", "motif", "extrait"),
 }
 
 
@@ -140,7 +142,7 @@ def _match_reviews(words, exact, existing_names, white):
     return candidates
 
 
-def _resolve(plan, redirects, reviews):
+def _resolve(plan, redirects, reviews, excluded_targets):
     by_key = defaultdict(list)
     rows = plan["insert"] + plan["update"]
     for row in rows:
@@ -149,7 +151,7 @@ def _resolve(plan, redirects, reviews):
 
     def alias(owner, name, kind, entry_id):
         key = match_key(name)
-        if owner in by_key[key] or (owner, key) in seen:
+        if key in excluded_targets or owner in by_key[key] or (owner, key) in seen:
             return
         if not key or len(name) > 120 or len(key) > 120:
             reviews["relations"].append((entry_id, kind, name, "invalid_alias"))
@@ -194,16 +196,32 @@ def plan_import(entries: Path, existing: Path, out: Path):
         raise ValueError("Identifiants ref_2017 en double")
     reviews = {k: [] for k in REVIEWS}
     plan = dict(existing=snapshot, insert=[], update=[], alias=[], made_by=[])
+    exclusions, excluded_targets = instrument_exclusions(data)
+    existing_excluded = set()
     eligible = []
     for entry in data:
+        ref = entry["entry_id"]
+        if ref in exclusions:
+            name = entry["display_name"]
+            motif, excerpt = exclusions[ref]
+            reviews["excluded"].append((ref, name, motif, excerpt))
+            key = match_key(name)
+            for existing_row in by_key.get(key, []):
+                existing_excluded.add(key)
+                existing_motif = motif.removesuffix("_cible") + "_existant"
+                reviews["excluded"].append((ref, name, existing_motif,
+                                            f'Fiche {existing_row["id"]} · {existing_row["company"]}'))
+            continue
         if is_truncated_name(entry["display_name"]):
-            reviews["names"].append((entry["entry_id"], entry["display_name"], "tronque", ""))
+            reviews["names"].append((ref, entry["display_name"], "tronque", ""))
             continue
         if "name_review" in entry["flags"]:
-            reviews["names"].append((entry["entry_id"], entry["display_name"], "name_review", ""))
+            reviews["names"].append((ref, entry["display_name"], "name_review", ""))
         if not entry["is_redirect"]:
             _spelling(entry)
         entry["match_key"] = match_key(entry["display_name"])
+        for field in ("see", "made_by", "serials_see"):
+            entry[field] = [target for target in entry[field] if match_key(target) not in excluded_targets]
         eligible.append(entry)
 
     house_keys = {e["match_key"] for e in eligible if not e["is_white_label"]}
@@ -244,14 +262,14 @@ def plan_import(entries: Path, existing: Path, out: Path):
         if len(item["company"]) > 60 or not key or len(key) > 120 or len(item["source_ref"]) > 40:
             reviews["names"].append((ref, item["company"], "invalid_length_or_key", ""))
             continue
-        if len(exact) == 1 and not homonym and not white:
+        if len(exact) == 1 and not homonym and not white and key not in existing_excluded:
             item["id"] = int(exact[0]["id"])
             plan["update"].append(item)
             continue
         if not review_matches(key, name, item["entry_ids"], white):
             plan["insert"].append(item)
     reviews["matches"].extend((*values, ",".join(dict.fromkeys(ids)), "oui") for values, ids in ambiguous.values())
-    _resolve(plan, redirects, reviews)
+    _resolve(plan, redirects, reviews, excluded_targets)
     out.mkdir(parents=True, exist_ok=True)
     for kind, header in REVIEWS.items():
         with (out / f"review_{kind}.csv").open("w", encoding="utf-8", newline="") as stream:
