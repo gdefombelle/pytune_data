@@ -15,6 +15,7 @@ _STATES = set(
 _MARK = re.compile(r"[★*•♦☆]+")
 _MARKDOWN_PREFIX = re.compile(r"^(?:#+\s*|[-*•]\s+)+")
 _PAGE = re.compile(r"\d{1,3}")
+_INLINE_DATE = re.compile(r"\s+(?=(?:circa|est\.\s*(?:(?:about|late)\s+)?|established)\s*\d{4}\b)", re.I)
 _CELL = re.compile(r"(\d{4})\s*[-–—]\s*(\d+)")
 _YEAR_START = re.compile(r"(?<!\S)\d{4}\s*[-–—]")
 _FOUND = re.compile(r"\b(?:est\.\s*(?:(?:late|about)\s+)?|established\s+(?:[^.;]{1,60}?\bin\s+|in\s+)?)(\d{4})\b", re.I)
@@ -23,7 +24,9 @@ _REL = re.compile(r"\b(see|name used by|made by)\s+(?:the\s+)?", re.I)
 _SERIAL_REF = re.compile(r"\s+for (?:additional )?serial numbers?\b", re.I)
 _BOOK_REF = re.compile(r"\bin\s+(?:the\s+)?(?:(?:front|back)\s+)?pages?\s+of\s+(?:this|the)\b", re.I)
 _END = re.compile(r"[;!?]|\.(?=\s+|$)")
+_SENTENCE_END = re.compile(r"[.!?](?=\s|$)")
 _ABBREVIATION = re.compile(r"\b(?:[^\W\d_]|co|bros|mfg|inc|ltd|st|corp|cie|jr|sr)$", re.I)
+_SECONDARY = re.compile(r"\balso\s+(?:(?:made|built)\s+)?", re.I)
 _NEXT_SENTENCE = re.compile(r"\s+(?:see\b|made by\b|name used by\b|est\.)", re.I)
 _TARGET_END = re.compile(
     r"[,;]|\s+\(|\s+(?:with|sold|for|and\s+later|until|after|from|who|which)\b"
@@ -43,6 +46,8 @@ def heading(line: str):
     marker = _MARK.search(line)
     before = line[:marker.start()] if marker else line
     parts = [part.strip() for part in before.split(",")]
+    if not _upper(parts[0]):
+        parts[:1] = _INLINE_DATE.split(parts[0], maxsplit=1)
     if not _upper(parts[0]) or sum(c.isalpha() for c in parts[0]) < 2:
         return None
     segments = [parts.pop(0)]
@@ -91,7 +96,7 @@ def _relations(text: str):
         phrase = text[hit.end():end.start() if end else last]
         kind = "see" if hit[1].lower() == "see" else "made_by"
         if kind == "see" and _BOOK_REF.search(phrase):
-            narrative.append(text[narrative_start:hit.end()])
+            narrative.extend((text[narrative_start:hit.end()], " " * len(phrase)))
             narrative_start = hit.end() + len(phrase)
             pure = False
             continue
@@ -105,7 +110,7 @@ def _relations(text: str):
                 phrase = phrase[:stop.start()]
                 break
         # Le nom d'une cible n'indique pas quels instruments fabrique l'entrée courante.
-        narrative.append(text[narrative_start:hit.end()])
+        narrative.extend((text[narrative_start:hit.end()], " " * len(phrase)))
         narrative_start = hit.end() + len(phrase)
         target = phrase.strip(" .;,")
         items = re.split(r"\s+(?:or|and)\s+", target, flags=re.I)
@@ -117,7 +122,49 @@ def _relations(text: str):
                 result[kind].append(item)
     result["is_redirect"] = bool(pure and result["see"] and not text[last:].strip(" .;,"))
     narrative.append(text[narrative_start:])
-    return result, " ".join(narrative)
+    return result, "".join(narrative)
+
+
+def _first_sentence_end(text):
+    for stop in _SENTENCE_END.finditer(text):
+        prefix = text[:stop.start()]
+        abbreviation = _ABBREVIATION.search(prefix)
+        if stop[0] != ".":
+            return stop.end()
+        if not (abbreviation and (len(abbreviation[0]) > 1 or abbreviation[0].isupper())
+                or re.search(r"\best$", prefix, re.I)):
+            return stop.end()
+    return len(text)
+
+
+def _secondary_activity(text):
+    for prefix in _SECONDARY.finditer(text):
+        tail = text[prefix.end():]
+        scope = instrument_scope("", [], tail)
+        if scope and re.match(rf"{re.escape(scope['extrait'])}\b", tail):
+            return True
+    return False
+
+
+def _entry_instrument_scope(entry, text, narrative):
+    scope = instrument_scope(entry["display_name"], entry["segments"], narrative)
+    if not scope:
+        return None
+    if scope["mixte"] or _secondary_activity(narrative):
+        scope["mixte"] = True
+    elif scope["source"] == "nom":
+        scope["preuve"] = entry["raw_name"][:200]
+    elif entry["serial_tables"]:
+        return None
+    else:
+        word = re.search(rf"\b{re.escape(scope['extrait'])}\b", narrative)
+        sentence_end = _first_sentence_end(text)
+        if word.end() > max(sentence_end, 160):
+            return None
+        end = sentence_end if word.end() <= sentence_end else 160
+        start = word.end() - 160 if word.end() > 200 else 0
+        scope["preuve"] = text[start:min(end, start + 200)].strip()
+    return scope
 
 
 def _finish(entry):
@@ -131,7 +178,7 @@ def _finish(entry):
                                  r"\b(?:discontinued|closed|liquidated|out of business|stopped)\b")
     relations, narrative = _relations(text)
     entry.update(relations)
-    scope = instrument_scope(entry["display_name"], entry["segments"], narrative)
+    scope = _entry_instrument_scope(entry, text, narrative)
     if scope:
         entry["instrument_scope"] = scope
     if entry["serial_tables"]:
@@ -149,23 +196,27 @@ def instrument_exclusions(entries):
         name = entry["display_name"]
         by_key[match_key(name)].append(entry)
         scope = entry.get("instrument_scope") or instrument_scope(name, entry["segments"])
-        if scope and not scope["mixte"]:
-            excluded[ref] = (scope["motif"], f'{scope["source"]} : {scope["extrait"]}')
+        if scope and not scope["mixte"] and (
+                scope["source"] == "nom" or (scope.get("preuve") and not entry["serial_tables"])):
+            proof = scope.get("preuve", name)
+            excluded[ref] = (scope["motif"], f'{scope["source"]} : {scope["extrait"]}', proof[:200])
         elif entry["is_white_label"] or entry["is_redirect"]:
-            keys = [match_key(target) for field in ("see", "made_by", "serials_see")
-                    for target in entry[field]]
-            if keys:
-                references[ref] = keys
+            targets = [(match_key(target), label, target) for field, label in (("see", "See"), ("made_by", "Made by"))
+                       for target in entry[field]]
+            if targets:
+                references[ref] = targets
 
     while True:
         excluded_keys = {key: rows[0] for key, rows in by_key.items()
                          if all(row["entry_id"] in excluded for row in rows)}
         propagated = {}
-        for ref, keys in references.items():
-            if ref not in excluded and all(key in excluded_keys for key in keys):
-                target = excluded_keys[keys[0]]
-                motif, _ = excluded[target["entry_id"]]
-                propagated[ref] = (motif.removesuffix("_cible") + "_cible", target["display_name"])
+        for ref, targets in references.items():
+            if ref not in excluded and all(key in excluded_keys for key, _, _ in targets):
+                key, label, name = targets[0]
+                target = excluded_keys[key]
+                motif, _, _ = excluded[target["entry_id"]]
+                propagated[ref] = (motif.removesuffix("_cible") + "_cible",
+                                   target["display_name"], f"{label} {name}"[:200])
         if not propagated:
             return excluded, excluded_keys
         excluded.update(propagated)
@@ -322,7 +373,7 @@ def parse(src: Path, out: Path):
         excluded, _ = instrument_exclusions(records)
         for record in records:
             if record["entry_id"] in excluded:
-                motif, _ = excluded[record["entry_id"]]
+                motif, _, _ = excluded[record["entry_id"]]
                 record["excluded"] = motif.removesuffix("_cible")
                 for table in record["serial_tables"]:
                     table["excluded"] = record["excluded"]

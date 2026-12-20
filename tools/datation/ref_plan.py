@@ -22,7 +22,7 @@ REVIEWS = {
     "homonyms": ("entry_id", "match_key", "company", "location_raw", "reason"),
     "matches": ("entry_id", "match_key", "existing_id", "existing_company", "score", "reason", "entry_ids", "bloque"),
     "relations": ("entry_id", "kind", "target", "reason"),
-    "excluded": ("entry_id", "display_name", "motif", "extrait"),
+    "excluded": ("entry_id", "display_name", "motif", "extrait", "preuve"),
 }
 
 
@@ -197,20 +197,18 @@ def plan_import(entries: Path, existing: Path, out: Path):
     reviews = {k: [] for k in REVIEWS}
     plan = dict(existing=snapshot, insert=[], update=[], alias=[], made_by=[])
     exclusions, excluded_targets = instrument_exclusions(data)
-    existing_excluded = set()
     eligible = []
     for entry in data:
         ref = entry["entry_id"]
         if ref in exclusions:
             name = entry["display_name"]
-            motif, excerpt = exclusions[ref]
-            reviews["excluded"].append((ref, name, motif, excerpt))
+            motif, excerpt, proof = exclusions[ref]
+            reviews["excluded"].append((ref, name, motif, excerpt, proof))
             key = match_key(name)
             for existing_row in by_key.get(key, []):
-                existing_excluded.add(key)
                 existing_motif = motif.removesuffix("_cible") + "_existant"
                 reviews["excluded"].append((ref, name, existing_motif,
-                                            f'Fiche {existing_row["id"]} · {existing_row["company"]}'))
+                                            f'Fiche {existing_row["id"]} · {existing_row["company"]}', proof))
             continue
         if is_truncated_name(entry["display_name"]):
             reviews["names"].append((ref, entry["display_name"], "tronque", ""))
@@ -262,7 +260,7 @@ def plan_import(entries: Path, existing: Path, out: Path):
         if len(item["company"]) > 60 or not key or len(key) > 120 or len(item["source_ref"]) > 40:
             reviews["names"].append((ref, item["company"], "invalid_length_or_key", ""))
             continue
-        if len(exact) == 1 and not homonym and not white and key not in existing_excluded:
+        if len(exact) == 1 and not homonym and not white:
             item["id"] = int(exact[0]["id"])
             plan["update"].append(item)
             continue
