@@ -20,14 +20,17 @@ CREATE TABLE manufacturer_fact (
     id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     manufacturer_id integer NOT NULL REFERENCES manufacturer(id) ON DELETE CASCADE,
     field text NOT NULL CHECK (field IN ('place', 'country', 'years_active', 'founded_year',
-        'closed_year', 'permanently_closed', 'acquired_by', 'successor')),
+        'closed_year', 'permanently_closed', 'acquired_by', 'successor', 'notes')),
     value text NOT NULL CHECK (value <> ''),
-    source text NOT NULL CHECK (source IN ('ref_2017', 'aps')),
+    source text NOT NULL CHECK (source IN ('ref_2017', 'aps', 'notes', 'generated')),
     source_url text,
     confidence smallint NOT NULL CHECK (confidence BETWEEN 0 AND 100),
     applied boolean NOT NULL DEFAULT false,
     created_at timestamptz NOT NULL DEFAULT now(),
-    UNIQUE (manufacturer_id, field, source)
+    UNIQUE (manufacturer_id, field, source),
+    CHECK ((field = 'notes') = (source = 'generated')),
+    CHECK (source <> 'notes' OR field = 'acquired_by'),
+    CHECK (field <> 'notes' OR (char_length(value) <= 600 AND left(value, 7) = '[facts]'))
 );
 
 DO $acl$

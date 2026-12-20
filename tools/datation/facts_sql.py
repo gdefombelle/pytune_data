@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .aps_extract import match_pages, validate_facts
 from .aps_fetch import page_url
+from .facts_notes import generated_notes, historical_notes, note_prefixes
 from .ref_facts import years_active
 from .ref_sql import _CONFIRM, _values
 
@@ -16,12 +17,12 @@ FIELDS = dict(place="text", country="text", years_active="text", founded_year="s
               closed_year="smallint", permanently_closed="boolean", acquired_by="text")
 LIMITS = dict(place=120, country=50, years_active=50)
 YEARS = ("founded_year", "closed_year")
-_GUARDED = ("id", "company", *FIELDS, "notes", "wiki_url", "created_at", "originated_by", "status",
+_GUARDED = ("id", "company", *FIELDS, "wiki_url", "created_at", "originated_by", "status",
             "match_key", "is_white_label", "made_by_id", "source", "source_ref", "source_key")
-_REQUIRED = (*_GUARDED, "updated_at", "normalized_name")
+_REQUIRED = (*_GUARDED, "notes", "updated_at", "normalized_name")
 _COLUMNS = """manufacturer_id integer, field text, value text, source text,
     source_url text, confidence smallint, apply boolean"""
-_PRIORITY = {"aps": 0, "ref_2017": 1}
+_PRIORITY = {"aps": 0, "ref_2017": 1, "notes": 2}
 
 
 def _boolean(value):
@@ -80,7 +81,9 @@ def _collect(rows, ref, pages):
             raise ValueError("URL APS invalide")
         page["facts"] = validate_facts(page["facts"])
     matched, review = match_pages(pages, rows)
+    aliases = defaultdict(list)
     for i, page in matched:
+        aliases[i].extend(page["facts"]["aliases"] or [])
         fields = {k: v for k, v in page["facts"].items() if v is not None and k != "aliases"}
         founded, closed = fields.get("founded_year"), fields.get("closed_year")
         if founded is not None or closed is not None:
@@ -88,7 +91,7 @@ def _collect(rows, ref, pages):
         if closed is not None:
             fields.setdefault("permanently_closed", True)
         candidates.extend(_candidate(i, k, v, "aps", page["url"]) for k, v in fields.items())
-    return candidates, review
+    return candidates, review, aliases
 
 
 def _select(rows, candidates):
@@ -186,11 +189,21 @@ def _snapshot(rows, facts):
 _JOIN = "f.manufacturer_id = p.manufacturer_id AND f.field = p.field AND f.source = p.source"
 _DIFFERENT = "(f.value, f.source_url, f.confidence) IS DISTINCT FROM (p.value, p.source_url, p.confidence)"
 _LOCK = "LOCK TABLE manufacturer, manufacturer_fact IN SHARE ROW EXCLUSIVE MODE;\n"
+_BREAK = "(chr(10) || chr(10))"
+_PRESENT_NOTE = f"strpos({_BREAK} || coalesce(m.notes, '') || {_BREAK}, {_BREAK} || p.value || {_BREAK}) > 0"
+_NOTE_FIELDS = "id integer, size integer, digest text"
 
 
 def _records(facts):
     return ("CREATE TEMP TABLE d02 ON COMMIT DROP AS SELECT * FROM "
             + _values(facts, _COLUMNS) + ";\n")
+
+
+def _note_guard(prefixes):
+    return f"""IF EXISTS (SELECT FROM {prefixes} JOIN manufacturer m ON m.id = p.id
+        WHERE md5(left(coalesce(m.notes, ''), p.size)) <> p.digest) THEN
+        RAISE EXCEPTION 'Le préfixe d’une note historique a changé';
+    END IF;"""
 
 
 def _count_guard(rows):
@@ -215,28 +228,45 @@ def _apply():
     WITH p AS (
         SELECT manufacturer_id,
         {columns}
-        FROM d02 WHERE apply GROUP BY manufacturer_id
+        FROM d02 WHERE apply AND field <> 'notes' GROUP BY manufacturer_id
     )
     UPDATE manufacturer AS m SET
         {assignments}
     FROM p WHERE m.id = p.manufacturer_id;
-    UPDATE manufacturer_fact f SET applied = true FROM d02 p WHERE {_JOIN} AND p.apply;
+    UPDATE manufacturer_fact f SET applied = true FROM d02 p
+        WHERE {_JOIN} AND p.apply AND p.field <> 'notes';
+
+    WITH appended AS (
+        UPDATE manufacturer m
+        SET notes = CASE WHEN coalesce(m.notes, '') = '' THEN p.value
+                         ELSE m.notes || {_BREAK} || p.value END
+        FROM d02 p JOIN manufacturer_fact f ON {_JOIN}
+        WHERE p.field = 'notes' AND p.apply AND NOT f.applied
+          AND m.id = p.manufacturer_id AND NOT ({_PRESENT_NOTE})
+        RETURNING m.id
+    )
+    UPDATE manufacturer_fact f SET applied = true FROM appended
+    WHERE f.manufacturer_id = appended.id AND f.field = 'notes' AND f.source = 'generated';
 """
 
 
 def _ledger_check(source):
     return f"""NOT EXISTS (SELECT FROM {source}
         LEFT JOIN manufacturer_fact f ON {_JOIN}
-        WHERE f.id IS NULL OR {_DIFFERENT} OR (p.apply AND NOT f.applied))"""
+        JOIN manufacturer m ON m.id = p.manufacturer_id
+        WHERE f.id IS NULL OR {_DIFFERENT} OR (p.apply AND NOT f.applied)
+           OR (p.field = 'notes' AND NOT ({_PRESENT_NOTE})))"""
 
 
 def _import(rows, facts):
     before, after = _snapshot(rows, facts)
     return _begin() + _LOCK + _records(facts) + f"""
+CREATE TEMP TABLE d02_prefixes ON COMMIT DROP AS SELECT * FROM {_values(note_prefixes(rows), _NOTE_FIELDS)};
 DO $d02$
 DECLARE empreinte text := {_sql_digest()};
 BEGIN
     {_count_guard(rows)}
+    {_note_guard("d02_prefixes p")}
     IF empreinte = '{after}' AND {_ledger_check('d02 p')} THEN
         RAISE NOTICE 'Lot déjà appliqué';
         RETURN;
@@ -252,6 +282,7 @@ BEGIN
     WHERE NOT EXISTS (SELECT FROM manufacturer_fact f WHERE {_JOIN})
     ON CONFLICT (manufacturer_id, field, source) DO NOTHING;
     {_apply()}
+    {_note_guard("d02_prefixes p")}
     IF {_sql_digest()} <> '{after}' OR NOT {_ledger_check('d02 p')} THEN
         RAISE EXCEPTION 'Empreinte ou compte de faits incorrect, import annulé';
     END IF;
@@ -267,6 +298,7 @@ def _verify(rows, facts):
 DO $d02$
 BEGIN
     {_count_guard(rows)}
+    {_note_guard(_values(note_prefixes(rows), _NOTE_FIELDS))}
     IF {_sql_digest()} <> '{after}' OR NOT {_ledger_check(_values(facts, _COLUMNS))} THEN
         RAISE EXCEPTION 'Empreinte ou compte de faits incorrect';
     END IF;
@@ -286,42 +318,72 @@ def _rollback(facts):
     )
     return _begin(rollback=True) + _LOCK + _records(facts) + f"""
 DO $d02$
+DECLARE notes_modifiees text;
 BEGIN
     IF EXISTS (
         SELECT FROM d02 p JOIN manufacturer_fact f ON {_JOIN}
         JOIN manufacturer m ON m.id = p.manufacturer_id
-        WHERE {_DIFFERENT} OR (p.apply AND f.applied AND to_jsonb(m)->>p.field IS DISTINCT FROM f.value)
+        WHERE {_DIFFERENT} OR (p.field <> 'notes' AND p.apply AND f.applied
+                              AND to_jsonb(m)->>p.field IS DISTINCT FROM f.value)
     ) THEN
         RAISE EXCEPTION 'Un fait ou un champ appliqué a changé depuis l’import';
     END IF;
 {updates}
-    DELETE FROM manufacturer_fact f USING d02 p WHERE {_JOIN} AND (p.apply OR NOT f.applied);
+    WITH retired AS (
+        UPDATE manufacturer m SET notes = CASE WHEN m.notes = f.value THEN NULL
+            ELSE nullif(left(m.notes, length(m.notes) - length(f.value) - 2), '') END
+        FROM d02 p JOIN manufacturer_fact f ON {_JOIN}
+        WHERE m.id = f.manufacturer_id AND p.field = 'notes' AND p.apply AND f.applied
+          AND (m.notes = f.value OR right(m.notes, length(f.value) + 2) = {_BREAK} || f.value)
+        RETURNING m.id
+    )
+    UPDATE manufacturer_fact f SET applied = false FROM retired
+    WHERE f.manufacturer_id = retired.id AND f.field = 'notes' AND f.source = 'generated';
+    SELECT string_agg(f.manufacturer_id::text, ', ' ORDER BY f.manufacturer_id) INTO notes_modifiees
+    FROM d02 p JOIN manufacturer_fact f ON {_JOIN} WHERE p.field = 'notes' AND p.apply AND f.applied;
+    IF notes_modifiees IS NOT NULL THEN
+        RAISE NOTICE 'Notes modifiées, conservées sur les fiches %', notes_modifiees;
+    END IF;
+    DELETE FROM manufacturer_fact f USING d02 p WHERE {_JOIN}
+        AND (NOT f.applied OR (p.apply AND p.field <> 'notes'));
 END
 $d02$;
 COMMIT;
 """
 
 
-def generate(existing: Path, ref: Path, aps: Path | None, out: Path, *, estimate=False):
+def generate(existing: Path, ref: Path, aps: Path | None, out: Path, *, estimate=False, aliases=None):
     rows = read_existing(existing)
     ref_facts = json.loads(ref.read_text(encoding="utf-8"))
     pages = json.loads(aps.read_text(encoding="utf-8"))["pages"] if aps else []
-    candidates, review = _collect(rows, ref_facts, pages)
-    facts, conflicts = _select(rows, candidates)
+    candidates, review, by_alias = _collect(rows, ref_facts, pages)
+    if aliases:
+        with aliases.open(encoding="utf-8-sig", newline="") as stream:
+            for alias in csv.DictReader(stream):
+                by_alias[int(alias["manufacturer_id"])].append(alias["alias"])
+    owner_facts, notes_review = historical_notes(rows)
+    facts, conflicts = _select(rows, candidates + owner_facts)
+    added = generated_notes(rows, facts, by_alias)
+    facts.extend(added)
     origin = {int(row["id"]): ("crees" if row["originated_by"] == "ref_2017" else "historiques") for row in rows}
     counts = {kind: Counter(f["field"] for f in facts if f["apply"] and origin[f["manufacturer_id"]] == kind)
               for kind in ("historiques", "crees")}
-    report = dict(faits=len(facts), applications=counts, revue_aps=len(review), conflits=len(conflicts))
+    report = dict(faits=len(facts), applications=counts, revue_aps=len(review), conflits=len(conflicts),
+                  faits_repreneur_notes=sum(f["source"] == "notes" for f in facts),
+                  repreneurs_notes_appliques=sum(f["source"] == "notes" and f["apply"] for f in facts),
+                  revue_notes=len(notes_review))
     out.mkdir(parents=True, exist_ok=True)
     for name, headings, data in (
         ("review_aps", ("name", "url", "motif", "manufacturer_ids"), review),
         ("review_conflicts", ("manufacturer_id", "field", "motif", "source", "valeurs"), conflicts),
+        ("review_notes", ("manufacturer_id", "motif"), notes_review),
     ):
         with (out / f"{name}.csv").open("w", encoding="utf-8", newline="") as stream:
             writer = csv.writer(stream)
             writer.writerow(headings)
             writer.writerows(data)
     (out / "facts_plan_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    (out / "generated_notes.json").write_text(json.dumps(added, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     if not estimate:
         for name, sql in (("import", _import(rows, facts)), ("verify", _verify(rows, facts)),
                           ("rollback", _rollback(facts))):
@@ -334,4 +396,5 @@ if __name__ == "__main__":
     for key in ("existing", "ref", "out", "aps"):
         cli.add_argument(f"--{key}", type=Path, required=key != "aps")
     cli.add_argument("--estimate", action="store_true", help="Revues et comptes, sans SQL")
+    cli.add_argument("--aliases", type=Path, help="CSV facultatif manufacturer_id,alias")
     print(json.dumps(generate(**vars(cli.parse_args()))))
