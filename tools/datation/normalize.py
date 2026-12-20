@@ -19,6 +19,10 @@ _EQUIVALENTS = {
     "benj": "benjamin", "edw": "edward",
 }
 _FAMILY_WORDS = {"and", "son", "sons", "bros"}
+_SURNAME_IGNORED = _FAMILY_WORDS | set(
+    "piano pianos organ organs player players grand upright company co music musical "
+    "instrument instruments american automatic electric art apartment studio the de von van la le".split()
+)
 _TRUNCATED_NAME = re.compile(r"(?:[&,/\-]|\b(?:and|de|the))$", re.I)
 
 
@@ -73,7 +77,12 @@ def match_key(name: str) -> str:
 
 
 def surname(words: list[str]) -> str | None:
-    return next((word for word in reversed(words) if word not in _FAMILY_WORDS), None)
+    return next((word for word in reversed(words) if word not in _SURNAME_IGNORED), None)
+
+
+def given_initial(words: list[str]) -> str | None:
+    personal = [word for word in words if word not in _SURNAME_IGNORED]
+    return personal[0][0] if len(personal) >= 2 and personal[0][0].isalpha() else None
 
 
 def similarity_key(words: list[str]) -> str:

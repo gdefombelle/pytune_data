@@ -11,7 +11,7 @@ import re
 from unidecode import unidecode
 
 from .normalize import (
-    display_name, is_truncated_name, match_key, match_words, similar, similarity_key, surname,
+    display_name, given_initial, is_truncated_name, match_key, match_words, similar, similarity_key, surname,
 )
 
 BASIC = ("id", "company", "originated_by", "status")
@@ -19,7 +19,7 @@ FULL = ("id", "company", "place", "country", "years_active", "notes", "status", 
 REVIEWS = {
     "names": ("entry_id", "company", "reason", "values"),
     "homonyms": ("entry_id", "match_key", "company", "location_raw", "reason"),
-    "matches": ("entry_id", "match_key", "existing_id", "existing_company", "score", "reason", "entry_ids"),
+    "matches": ("entry_id", "match_key", "existing_id", "existing_company", "score", "reason", "entry_ids", "bloque"),
     "relations": ("entry_id", "kind", "target", "reason"),
 }
 
@@ -113,22 +113,30 @@ def _groups(entries, reviews):
 def _match_reviews(words, exact, existing_names, white):
     if exact:
         reason = "marque_blanche_vs_existant" if white else "ambiguous"
-        return [(row, "1.000000", reason) for row in exact]
+        return [(row, "1.000000", reason, True) for row in exact]
 
     family = surname(words)
+    initial = given_initial(words)
     reduced = similarity_key(words)
     candidates = []
-    for row, other_family, other_reduced in existing_names:
+    for row, other_family, other_initial, other_reduced in existing_names:
         score = similar(reduced, other_reduced) if min(len(reduced), len(other_reduced)) >= 5 else None
-        if score is not None and score >= .80 and white:
-            reason = "marque_blanche_vs_existant"
-        elif family and family == other_family:
+        is_similar = score is not None and score >= .80
+        if white:
+            if is_similar:
+                candidates.append((row, f"{score:.6f}", "marque_blanche_similaire", False))
+            continue
+        if not family or not other_family:
+            continue
+        if family == other_family:
+            if reduced != family and (initial is None or initial != other_initial):
+                continue
             reason = "meme_nom_de_famille"
-        elif score is not None and score >= .80:
+        elif is_similar:
             reason = "similar"
         else:
             continue
-        candidates.append((row, f"{score:.6f}" if score is not None else "", reason))
+        candidates.append((row, f"{score:.6f}" if score is not None else "", reason, True))
     return candidates
 
 
@@ -178,7 +186,7 @@ def plan_import(entries: Path, existing: Path, out: Path):
     for row in rows:
         words = match_words(row["company"])
         by_key["".join(words)].append(row)
-        existing_names.append((row, surname(words), similarity_key(words)))
+        existing_names.append((row, surname(words), given_initial(words), similarity_key(words)))
     with entries.open(encoding="utf-8") as stream:
         data = [json.loads(line) for line in stream if line.strip()]
     by_id = {entry["entry_id"]: entry for entry in data}
@@ -204,15 +212,15 @@ def plan_import(entries: Path, existing: Path, out: Path):
 
     def review_matches(key, name, entry_ids, white):
         candidates = _match_reviews(match_words(name), by_key.get(key, []), existing_names, white)
-        for candidate, score, reason in candidates:
+        for candidate, score, reason, blocks in candidates:
             existing_id = candidate["id"]
             values = (entry_ids[0], key, existing_id, candidate["company"], score, reason)
             if reason == "ambiguous":
                 _, ids = ambiguous.setdefault(existing_id, (values, []))
                 ids.extend(entry_ids)
             else:
-                reviews["matches"].append((*values, ",".join(entry_ids)))
-        return bool(candidates)
+                reviews["matches"].append((*values, ",".join(entry_ids), "oui" if blocks else "non"))
+        return any(blocks for _, _, _, blocks in candidates)
 
     for entry in eligible:
         ref, key, name = (entry[field] for field in ("entry_id", "match_key", "display_name"))
@@ -229,19 +237,20 @@ def plan_import(entries: Path, existing: Path, out: Path):
         ref = item["entry_ids"][0]
         white = item["is_white_label"]
         name = by_id[ref]["display_name"]
-        if white and review_matches(key, name, item["entry_ids"], white):
+        exact = by_key.get(key, [])
+        if white and exact:
+            review_matches(key, name, item["entry_ids"], white)
             continue
         if len(item["company"]) > 60 or not key or len(key) > 120 or len(item["source_ref"]) > 40:
             reviews["names"].append((ref, item["company"], "invalid_length_or_key", ""))
             continue
-        exact = by_key.get(key, [])
         if len(exact) == 1 and not homonym and not white:
             item["id"] = int(exact[0]["id"])
             plan["update"].append(item)
             continue
-        if white or not review_matches(key, name, item["entry_ids"], white):
+        if not review_matches(key, name, item["entry_ids"], white):
             plan["insert"].append(item)
-    reviews["matches"].extend((*values, ",".join(dict.fromkeys(ids))) for values, ids in ambiguous.values())
+    reviews["matches"].extend((*values, ",".join(dict.fromkeys(ids)), "oui") for values, ids in ambiguous.values())
     _resolve(plan, redirects, reviews)
     out.mkdir(parents=True, exist_ok=True)
     for kind, header in REVIEWS.items():
