@@ -13,6 +13,7 @@ from typing import Dict, List, Optional
 from pydantic import BaseModel
 from typing import Optional
 from enum import Enum
+from decimal import Decimal
 
 from pytune_data.db import init
 
@@ -236,6 +237,7 @@ class User(Model):
     # Relations existantes
     pianos = fields.ReverseRelation["UserPianoModel"]
     sessions = fields.ReverseRelation["Session"]
+    temperaments: fields.ReverseRelation["UserTemperament"]
 
     # Auth / identité
     username = fields.CharField(max_length=255, unique=True, index=True)
@@ -1154,3 +1156,214 @@ class Contact(Model):
         if self.email:
             return f"Contact(id={self.id}, email={self.email})"
         return f"Contact(id={self.id})"
+
+
+#===========================
+# ----- TEMPERAMENTS -----
+#===========================
+class NoteOrder(str, Enum):
+    C = "C"
+    A = "A"
+
+
+class NoteName(str, Enum):
+    C = "C"
+    C_SHARP = "C#"
+    D = "D"
+    E_FLAT = "Eb"
+    E = "E"
+    F = "F"
+    F_SHARP = "F#"
+    G = "G"
+    A_FLAT = "Ab"
+    A = "A"
+    B_FLAT = "Bb"
+    B = "B"
+
+
+class TemperamentFamily(Model):
+    id = fields.UUIDField(pk=True)
+
+    code = fields.CharField(max_length=64, unique=True)
+    name = fields.CharField(max_length=128)
+    short_name = fields.CharField(max_length=64, null=True)
+
+    sort_order = fields.IntField(default=100)
+    is_active = fields.BooleanField(default=True)
+
+    summary = fields.TextField(null=True)
+    description = fields.TextField(null=True)
+
+    doc = fields.JSONField(default=dict)
+
+    created_at = fields.DatetimeField(auto_now_add=True)
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    temperaments: fields.ReverseRelation["TemperamentLibrary"]
+    user_temperaments: fields.ReverseRelation["UserTemperament"]
+
+    class Meta:
+        table = "temperament_family"
+        ordering = ["sort_order", "name"]
+
+    def __str__(self) -> str:
+        return f"{self.code} - {self.name}"
+
+
+class TemperamentLibrary(Model):
+    id = fields.UUIDField(pk=True)
+
+    code = fields.CharField(max_length=128, unique=True)
+    name = fields.CharField(max_length=255)
+    short_name = fields.CharField(max_length=128, null=True)
+
+    family: fields.ForeignKeyRelation[TemperamentFamily] = fields.ForeignKeyField(
+        "models.TemperamentFamily",
+        related_name="temperaments",
+        on_delete=fields.RESTRICT,
+    )
+
+    historical_year = fields.IntField(null=True)
+    author = fields.CharField(max_length=255, null=True)
+    region = fields.CharField(max_length=255, null=True)
+
+    summary = fields.TextField(null=True)
+    description = fields.TextField(null=True)
+
+    aliases = fields.JSONField(default=list)
+    source_refs = fields.JSONField(default=list)
+    doc = fields.JSONField(default=dict)
+
+    note_order = fields.CharEnumField(NoteOrder, default=NoteOrder.C)
+
+    builtin = fields.BooleanField(default=True)
+    editable = fields.BooleanField(default=False)
+    is_active = fields.BooleanField(default=True)
+
+    schema_version = fields.IntField(default=1)
+
+    created_at = fields.DatetimeField(auto_now_add=True)
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    note_offsets: fields.ReverseRelation["TemperamentNoteOffset"]
+    derived_user_temperaments: fields.ReverseRelation["UserTemperament"]
+
+    class Meta:
+        table = "temperament_library"
+        ordering = ["name"]
+
+    def __str__(self) -> str:
+        return f"{self.code} - {self.name}"
+
+
+class TemperamentNoteOffset(Model):
+    id = fields.UUIDField(pk=True)
+
+    temperament: fields.ForeignKeyRelation[TemperamentLibrary] = fields.ForeignKeyField(
+        "models.TemperamentLibrary",
+        related_name="note_offsets",
+        on_delete=fields.CASCADE,
+    )
+
+    note_index = fields.SmallIntField()
+    note_name = fields.CharEnumField(NoteName)
+
+    offset_cents = fields.DecimalField(
+        max_digits=8,
+        decimal_places=4,
+        default=Decimal("0.0000"),
+    )
+
+    created_at = fields.DatetimeField(auto_now_add=True)
+
+    class Meta:
+        table = "temperament_note_offsets"
+        ordering = ["note_index"]
+        unique_together = (("temperament", "note_index"), ("temperament", "note_name"))
+        indexes = [("temperament_id", "note_index")]
+
+    def __str__(self) -> str:
+        return f"{self.note_index}:{self.note_name} = {self.offset_cents}"
+
+
+class UserTemperament(Model):
+    id = fields.UUIDField(pk=True)
+
+    user: fields.ForeignKeyRelation["User"] = fields.ForeignKeyField(
+        "models.User",
+        related_name="temperaments",
+        on_delete=fields.CASCADE,
+    )
+
+    based_on_temperament: fields.ForeignKeyNullableRelation[TemperamentLibrary] = fields.ForeignKeyField(
+        "models.TemperamentLibrary",
+        related_name="derived_user_temperaments",
+        null=True,
+        on_delete=fields.SET_NULL,
+    )
+
+    family: fields.ForeignKeyRelation[TemperamentFamily] = fields.ForeignKeyField(
+        "models.TemperamentFamily",
+        related_name="user_temperaments",
+        on_delete=fields.RESTRICT,
+    )
+
+    code = fields.CharField(max_length=128, unique=True, null=True)
+
+    name = fields.CharField(max_length=255)
+    short_name = fields.CharField(max_length=128, null=True)
+    summary = fields.TextField(null=True)
+    description = fields.TextField(null=True)
+
+    note_order = fields.CharEnumField(NoteOrder, default=NoteOrder.C)
+
+    is_public = fields.BooleanField(default=False)
+    is_active = fields.BooleanField(default=True)
+
+    schema_version = fields.IntField(default=1)
+    doc = fields.JSONField(default=dict)
+
+    created_at = fields.DatetimeField(auto_now_add=True)
+    updated_at = fields.DatetimeField(auto_now=True)
+
+    note_offsets: fields.ReverseRelation["UserTemperamentNoteOffset"]
+
+    class Meta:
+        table = "user_temperaments"
+        ordering = ["-updated_at", "name"]
+
+    def __str__(self) -> str:
+        return self.name
+
+
+class UserTemperamentNoteOffset(Model):
+    id = fields.UUIDField(pk=True)
+
+    user_temperament: fields.ForeignKeyRelation[UserTemperament] = fields.ForeignKeyField(
+        "models.UserTemperament",
+        related_name="note_offsets",
+        on_delete=fields.CASCADE,
+    )
+
+    note_index = fields.SmallIntField()
+    note_name = fields.CharEnumField(NoteName)
+
+    offset_cents = fields.DecimalField(
+        max_digits=8,
+        decimal_places=4,
+        default=Decimal("0.0000"),
+    )
+
+    created_at = fields.DatetimeField(auto_now_add=True)
+
+    class Meta:
+        table = "user_temperament_note_offsets"
+        ordering = ["note_index"]
+        unique_together = (
+            ("user_temperament", "note_index"),
+            ("user_temperament", "note_name"),
+        )
+        indexes = [("user_temperament_id", "note_index")]
+
+    def __str__(self) -> str:
+        return f"{self.note_index}:{self.note_name} = {self.offset_cents}"
