@@ -363,9 +363,10 @@ def test_excluded_instruments_mark_serial_tables_and_existing_matches(tmp_path, 
     plan = _plan(tmp_path, f"12,{heading},{heading},,0\n")
     assert not any(plan[key] for key in ("insert", "update", "alias", "made_by"))
     direct, existing = _reviews(tmp_path, "excluded")
-    assert list(direct) == ["entry_id", "display_name", "motif", "extrait"]
+    assert list(direct) == ["entry_id", "display_name", "motif", "extrait", "preuve"]
     assert direct["motif"] == motif and direct["extrait"].startswith("nom : ")
     assert existing["motif"] == f"{motif}_existant" and existing["extrait"].startswith("Fiche 12")
+    assert direct["preuve"] == existing["preuve"] == heading
 
 
 def test_mixed_and_piano_instruments_stay_eligible(tmp_path):
@@ -376,12 +377,9 @@ def test_mixed_and_piano_instruments_stay_eligible(tmp_path):
     parse(tmp_path, tmp_path)
     plan = _plan(tmp_path)
     assert {row["company"] for row in plan["insert"]} == {
-        "Varel Piano & Organ Co.", "Ambre", "Bérine Harpsichord & Spinet", "Calvel Fortépiano",
+        "Varel Piano & Organ Co.", "Ambre", "Bérine Harpsichord & Spinet", "Calvel Fortépiano", "Dorné",
     }
-    excluded, = _reviews(tmp_path, "excluded")
-    assert (excluded["display_name"], excluded["motif"], excluded["extrait"]) == (
-        "Dorné", "orchestrion", "texte : orchestrions",
-    )
+    assert not _reviews(tmp_path, "excluded")
 
 
 def test_excludes_organ_targets_and_keeps_other_relations(tmp_path):
@@ -405,6 +403,84 @@ def test_excludes_organ_targets_and_keeps_other_relations(tmp_path):
     assert {row["display_name"]: row["motif"] for row in _reviews(tmp_path, "excluded")} == {
         "Néravie": "orgue_cible", "Alvine": "orgue_cible", "Bélion": "orgue_cible", "Sélénor Organ Co.": "orgue",
     }
+
+
+def test_serial_table_protects_against_text_only_exclusion(tmp_path):
+    _ocr_file(tmp_path, "page-7.json", "ALVINE, A former associate started building organs on his own.\n"
+              "| 1865-14 |\n7")
+    parse(tmp_path, tmp_path)
+    entry = json.loads((tmp_path / "ref_2017_entries.jsonl").read_text())
+    assert "excluded" not in entry and "excluded" not in entry["serial_tables"][0]
+    row, = _plan(tmp_path)["insert"]
+    assert row["company"] == "Alvine" and row["serial_tables"] == [[entry["entry_id"], 0]]
+    assert not _reviews(tmp_path, "excluded")
+
+
+@pytest.mark.parametrize("text,motif", [
+    ("Also made organs.", "orgue"),
+    ("Also built reed organs.", "orgue"),
+    ("Also organs.", "orgue"),
+    ("Organs and pianos were made there.", "orgue"),
+    ("Also made harpsichords.", "clavecin"),
+    ("Also built clavichords.", "clavecin"),
+    ("Also virginals.", "clavecin"),
+    ("Also built orchestrions.", "orchestrion"),
+])
+def test_secondary_activity_is_mixed(tmp_path, text, motif):
+    _ocr_file(tmp_path, "page-7.json", f"ALVINE, {text}\n7")
+    parse(tmp_path, tmp_path)
+    entry = json.loads((tmp_path / "ref_2017_entries.jsonl").read_text())
+    assert entry["instrument_scope"]["motif"] == motif and entry["instrument_scope"]["mixte"]
+    assert _plan(tmp_path)["insert"][0]["company"] == "Alvine"
+    assert not _reviews(tmp_path, "excluded")
+
+
+def test_introductory_instrument_exclusion_records_the_ocr_evidence(tmp_path):
+    long_intro = "The original workshop " * 11 + "built orchestrions."
+    late_text = "It opened here. " + "The workshop moved into a larger space. " * 5 + "An associate built organs."
+    _ocr_file(tmp_path, "page-7.json", "\n".join([
+        "ALVINE, Reed organs, see Varel Piano Co.",
+        "BÉRION, Est. 1883. Harpsichords were made here.",
+        f"CALVEAU, {long_intro}",
+        f"DORVAN, {late_text}",
+        "7",
+    ]))
+    parse(tmp_path, tmp_path)
+    row, = _plan(tmp_path)["insert"]
+    assert row["company"] == "Dorvan"
+    reed, harpsichord, orchestrion = _reviews(tmp_path, "excluded")
+    assert reed["preuve"] == "Reed organs, see Varel Piano Co."
+    assert harpsichord["preuve"] == "Est. 1883. Harpsichords were made here."
+    assert "orchestrions" in orchestrion["preuve"] and len(orchestrion["preuve"]) <= 200
+
+
+@pytest.mark.parametrize("date", ["", " Circa 1870."])
+def test_adjacent_organ_heading_does_not_inherit_the_white_label(tmp_path, date):
+    _ocr_file(tmp_path, "page-7.json", f"SÉLÉNOR ★\n\nSÉLÉNOR ORGAN CO.{date}\n7")
+    parse(tmp_path, tmp_path)
+    row, = _plan(tmp_path)["insert"]
+    assert row["company"] == "Sélénor" and row["is_white_label"]
+    review, = _reviews(tmp_path, "excluded")
+    assert review["display_name"] == "Sélénor Organ Co." and review["extrait"] == "nom : Organ"
+
+
+def test_organ_exclusion_does_not_block_an_eligible_entry_with_the_same_key(tmp_path):
+    _ocr_file(tmp_path, "page-7.json", "VAREL CO., Reed organs.\nVAREL, The maker built pianos.\n7")
+    parse(tmp_path, tmp_path)
+    plan = _plan(tmp_path, "12,Varel,Varel,,0\n")
+    row, = plan["update"]
+    assert row["id"] == 12 and row["entry_ids"] == ["p7-002"]
+    assert {review["entry_id"] for review in _reviews(tmp_path, "excluded")} == {"p7-001"}
+
+
+def test_a_serial_number_reference_alone_does_not_exclude_a_white_label(tmp_path):
+    _ocr_file(tmp_path, "page-7.json", "NÉRAVIE ★, See Sélénor Organ Co. for serial numbers.\n"
+              "SÉLÉNOR ORGAN CO.\n7")
+    parse(tmp_path, tmp_path)
+    row, = _plan(tmp_path)["insert"]
+    assert row["company"] == "Néravie" and row["is_white_label"]
+    review, = _reviews(tmp_path, "excluded")
+    assert review["display_name"] == "Sélénor Organ Co."
 
 
 def test_truncated_names_are_only_reviewed(tmp_path):
