@@ -2,6 +2,7 @@
 from collections import defaultdict
 from hashlib import md5
 import re
+from typing import NamedTuple
 
 MARKER = "[facts]"
 _VERBS = re.compile(
@@ -11,6 +12,26 @@ _VERBS = re.compile(
 )
 _CONNECTORS = {"and", "of", "the", "de", "du", "des", "et", "und", "van", "von", "la", "le"}
 _UNKNOWN = {"unknown", "none", "null", "n/a", "n.a", "independent", "inconnu", "aucun"}
+
+
+class Period(NamedTuple):
+    start: int | None
+    end: int | None
+
+    @property
+    def open_ended(self):
+        return self.end is None
+
+
+def parse_years_active(value):
+    """Les périodes D01 sans début (–1942) ne renseignent que la fin."""
+    match = re.fullmatch(r"(\d{4})?\s*[-–]\s*(\d{4}|present|\?)?", (value or "").strip(), re.I)
+    if not match:
+        return None
+    start, end = match.groups()
+    if not start and not (end and end.isdigit()):
+        return None
+    return Period(int(start) if start else None, int(end) if end and end.isdigit() else None)
 
 
 def company_note(note):
@@ -49,6 +70,10 @@ def _phrase(text):
 
 def make_note(values, *, white_label=False, maker=None, aliases=()):
     place, country, founded, closed = (values.get(key) for key in ("place", "country", "founded_year", "closed_year"))
+    period = parse_years_active(values.get("years_active"))
+    if period:
+        founded = founded or period.start
+    can_close = not period or not period.open_ended
     region = f"{place} ({country})" if place and country else place or country
     sentences = []
     if founded and region:
@@ -61,9 +86,9 @@ def make_note(values, *, white_label=False, maker=None, aliases=()):
         sentences.append(_phrase(f"Stencil brand made by {maker}" if maker else "Stencil brand"))
     elif maker:
         sentences.append(_phrase(f"Instruments made by {maker}"))
-    if closed:
+    if closed and can_close:
         sentences.append(_phrase(f"Closed {closed}"))
-    elif values.get("permanently_closed") == "true":
+    elif values.get("permanently_closed") == "true" and can_close:
         sentences.append("Permanently closed.")
     elif values.get("permanently_closed") == "false" and values.get("closed_year") is None:
         sentences.append("Listed as active.")
@@ -88,7 +113,7 @@ def generated_notes(rows, facts, aliases):
     generated = []
     for i, group in by_manufacturer.items():
         row = by_id[i]
-        values = {k: row[k] or None for k in ("place", "country", "founded_year", "closed_year",
+        values = {k: row[k] or None for k in ("place", "country", "years_active", "founded_year", "closed_year",
                                             "permanently_closed", "acquired_by")}
         for fact in group:
             if fact["apply"] or fact["field"] == "successor":

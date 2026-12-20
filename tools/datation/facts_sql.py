@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .aps_extract import match_pages, validate_facts
 from .aps_fetch import page_url
-from .facts_notes import generated_notes, historical_notes, note_prefixes
+from .facts_notes import generated_notes, historical_notes, note_prefixes, parse_years_active
 from .ref_facts import years_active
 from .ref_sql import _CONFIRM, _values
 
@@ -94,6 +94,54 @@ def _collect(rows, ref, pages):
     return candidates, review, aliases
 
 
+def _check_period(i, row, selected, closures, conflicts):
+    proposed = selected.get("years_active")
+    raw = proposed["value"] if proposed else row["years_active"]
+    period = parse_years_active(raw)
+    if not period:
+        return
+
+    def reject(field, other):
+        fact = selected.pop(field)
+        conflicts.append((i, field, "contredit_years_active", fact["source"],
+                          f'{fact["value"]} / {other}'))
+
+    def incompatible(field, value):
+        if field == "founded_year":
+            return period.start is not None and abs(int(value) - period.start) > 2
+        if field == "closed_year":
+            return period.open_ended or abs(int(value) - period.end) > 2
+        return value == "true" and period.open_ended
+
+    # Une période proposée ne peut pas contredire une valeur déjà renseignée.
+    if proposed:
+        for field in (*YEARS, "permanently_closed"):
+            if row[field] and incompatible(field, row[field]):
+                reject("years_active", f"{field}={row[field]}")
+                return
+
+    # Même si closed_year est déjà renseigné, contrôler l'année qui a fourni
+    # le booléen de fermeture dans la source retenue.
+    closed = row["closed_year"] or selected.get("closed_year", {}).get("value")
+    flag = selected.get("permanently_closed")
+    if flag and flag["value"] == "true":
+        for year in closures:
+            if year["source"] == flag["source"] and incompatible("closed_year", year["value"]):
+                closed = year["value"]
+                break
+    bad_end = closed and incompatible("closed_year", closed)
+    for field in (*YEARS, "permanently_closed"):
+        fact = selected.get(field)
+        if not fact:
+            continue
+        linked = field == "permanently_closed" and fact["value"] == "true" and bad_end
+        if linked or incompatible(field, fact["value"]):
+            reject(field, f"{raw} (closed_year={closed})" if linked else raw)
+            # Deux propositions incompatibles restent toutes deux en revue.
+            if "years_active" in selected:
+                reject("years_active", f'{field}={fact["value"]}')
+
+
 def _select(rows, candidates):
     by_id = {int(row["id"]): row for row in rows}
     by_field = defaultdict(list)
@@ -110,7 +158,7 @@ def _select(rows, candidates):
         by_field[i, field].append(facts[0])
 
     blocked_years = set()
-    selections = {}
+    selections = defaultdict(dict)
     for (i, field), facts in by_field.items():
         facts.sort(key=lambda f: _PRIORITY[f["source"]])
         winner = facts[0]
@@ -125,20 +173,20 @@ def _select(rows, candidates):
         if field in FIELDS and not by_id[i][field]:
             valid = next((f for f in facts if field not in LIMITS or len(f["value"]) <= LIMITS[field]), None)
             if valid:
-                selections[i, field] = valid
+                selections[i][field] = valid
 
-    for i in by_id:
-        dates = [by_id[i][field] or selections.get((i, field), {}).get("value") for field in YEARS]
+    for i, row in by_id.items():
+        selected = selections.get(i, {})
+        if i in blocked_years:
+            selected.pop("years_active", None)
+        _check_period(i, row, selected, by_field.get((i, "closed_year"), ()), conflicts)
+        dates = [row[field] or selected.get(field, {}).get("value") for field in YEARS]
         if all(dates) and int(dates[0]) > int(dates[1]):
             conflicts.append((i, "years_active", "ordre_des_annees", "", " / ".join(dates)))
-            for field in YEARS:
-                selections.pop((i, field), None)
-            blocked_years.add(i)
-        period = selections.get((i, "years_active"))
-        if period and (i in blocked_years or period["value"] != years_active(*dates)):
-            selections.pop((i, "years_active"))
-    for fact in selections.values():
-        fact["apply"] = True
+            for field in (*YEARS, "years_active"):
+                selected.pop(field, None)
+        for fact in selected.values():
+            fact["apply"] = True
     return [fact for facts in by_field.values() for fact in facts], conflicts
 
 
