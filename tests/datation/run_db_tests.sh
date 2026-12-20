@@ -5,6 +5,7 @@ cd "$(dirname "$0")/../.."
 version=${1:-15}
 migration=migrations/20261220_manufacturer_sources
 facts_migration=migrations/20261221_manufacturer_facts
+serial_migration=migrations/20261222_serial_numbers_sources
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/datation-db.XXXXXXXX")
 container=""
 cleanup() {
@@ -128,6 +129,107 @@ JSON
     db -c "UPDATE manufacturer SET notes=NULL WHERE company='Récif'"
 }
 
+serial_snapshot() {
+    db -c 'SELECT row_to_json(s) FROM manufacturer_serial_numbers s ORDER BY id;
+           SELECT last_value FROM piano_serial_numbers_id_seq;'
+}
+
+test_serials() {
+    local dir="$tmp/serials" target original key acl
+    local apply="$tmp/serials/import_serials.sql" check="$tmp/serials/verify_serials.sql"
+    local undo="$tmp/serials/rollback_serials.sql"
+    mkdir -p "$dir"
+    # Marque indépendante des liens de D01 pour simuler sa disparition après export.
+    target=$(db -c "INSERT INTO manufacturer(company, normalized_name, source_key)
+        VALUES ('Essai D03', 'Essai D03', 'ref_2017:p999-001') RETURNING id")
+    original=$(db -c "SELECT id FROM manufacturer WHERE company='Sélénia'")
+    key=$(db -c "SELECT split_part(source_key, ':', 2) FROM manufacturer WHERE id=$original")
+    [[ -n $key ]]
+    db -c 'COPY (SELECT id, company, source_key FROM manufacturer ORDER BY id) TO STDOUT CSV HEADER' >"$dir/db.csv"
+    db -c 'COPY (SELECT * FROM manufacturer_serial_numbers ORDER BY id) TO STDOUT CSV HEADER' >"$dir/serials.csv"
+    cat >"$dir/entries.jsonl" <<JSON
+{"entry_id":"$key","serial_tables":[{"page":998,"cells":[{"year":2048,"serial":"710000079"}]}]}
+{"entry_id":"p999-002","serial_tables":[{"page":999,"cells":[{"year":2047,"serial":"810000071"},{"year":2049,"serial":"810000093"}]}]}
+JSON
+    cat >"$dir/plan.json" <<JSON
+{"insert":[{"source_key":"ref_2017:p999-001","entry_ids":["p999-001","p999-002"]}],
+ "update":[{"source_key":"ref_2017:$key","entry_ids":["$key"],"id":$original}]}
+JSON
+    tool serial_plan --entries "$dir/entries.jsonl" --plan "$dir/plan.json" --existing "$dir/db.csv" \
+        --serials "$dir/serials.csv" --out "$dir"
+    tool serial_sql --plan "$dir/serial_plan.json" --out "$dir"
+    refuse "$apply" 'Appliquer 20261222_serial_numbers_sources'
+
+    # Le deuxième passage doit conserver un index équivalent de nom différent.
+    if [[ $actor == postgres ]]; then
+        db -c 'CREATE INDEX fixture_lookup ON manufacturer_serial_numbers (manufacturer_id, serial_number_int)'
+    fi
+    schema >"$dir/before"
+    acl=$(db -c "SELECT relowner, relacl FROM pg_class WHERE oid='manufacturer_serial_numbers'::regclass")
+    script "$serial_migration/00_inspect.sql"
+    script "$serial_migration/01_migrate.sql"
+    schema >"$dir/once"
+    script "$serial_migration/01_migrate.sql"
+    schema >"$dir/twice"
+    diff -u "$dir/once" "$dir/twice"
+    verify "$serial_migration/02_verify.sql"
+    [[ $(db -c "SELECT relowner, relacl FROM pg_class WHERE oid='manufacturer_serial_numbers'::regclass") == "$acl" ]]
+    [[ $(db -c "SELECT count(*) FROM pg_indexes WHERE tablename='manufacturer_serial_numbers'
+               AND indexdef LIKE '%(manufacturer_id, serial_number_int)'") == 1 ]]
+    [[ $(db -c 'SELECT count(*) FROM manufacturer_serial_numbers
+               WHERE source IS NULL AND source_ref IS NULL AND NOT internal_only') == 2 ]]
+
+    db -c "UPDATE manufacturer SET id=-id WHERE id=$target"
+    refuse "$apply" 'Fabricant absent ou déjà numéroté'
+    db -c "UPDATE manufacturer SET id=-id WHERE id=-$target"
+    db -c "UPDATE manufacturer_serial_numbers SET manufacturer_id=$target WHERE manufacturer_id=$original"
+    refuse "$apply" 'Fabricant absent ou déjà numéroté'
+    db -c "UPDATE manufacturer_serial_numbers SET manufacturer_id=$original WHERE manufacturer_id=$target"
+    db -c "INSERT INTO manufacturer_serial_numbers(id, manufacturer_id, serial_number, year)
+           VALUES (-1, $original, '710000083', 2048)"
+    refuse "$apply" 'La table des numéros a changé'
+    db -c 'DELETE FROM manufacturer_serial_numbers WHERE id=-1'
+    db -c 'UPDATE manufacturer_serial_numbers SET id=id+1 WHERE id=(SELECT max(id) FROM manufacturer_serial_numbers)'
+    refuse "$apply" 'La table des numéros a changé'
+    db -c 'UPDATE manufacturer_serial_numbers SET id=id-1 WHERE id=(SELECT max(id) FROM manufacturer_serial_numbers)'
+    db -c 'UPDATE manufacturer_serial_numbers SET kind=2 WHERE kind=1'
+    refuse "$apply" 'La table des numéros a changé'
+    db -c 'UPDATE manufacturer_serial_numbers SET kind=1 WHERE kind=2'
+    db -c 'ALTER TABLE manufacturer_serial_numbers DISABLE TRIGGER serial_number_conversion'
+    refuse "$apply" 'Lot de numéros incohérent'
+    db -c 'ALTER TABLE manufacturer_serial_numbers ENABLE TRIGGER serial_number_conversion'
+    [[ $(db -c 'SELECT count(*) FROM manufacturer_serial_numbers') == 2 ]]
+
+    script "$apply"
+    serial_snapshot >"$dir/rows1"
+    script "$apply"
+    serial_snapshot >"$dir/rows2"
+    diff -u "$dir/rows1" "$dir/rows2"
+    [[ $(script "$check") == *'D03 empreinte et numéros OK'* ]]
+    [[ $(db -c "SELECT count(*) FROM manufacturer_serial_numbers") == 4 ]]
+    [[ $(db -c "SELECT count(*) FROM manufacturer_serial_numbers WHERE manufacturer_id=$target
+                AND source='ref_2017' AND source_ref='999' AND internal_only AND notes IS NULL
+                AND serial_number_int=serial_number::integer AND kind=0") == 2 ]]
+    db -c "UPDATE manufacturer_serial_numbers SET internal_only=false WHERE manufacturer_id=$target"
+    refuse "$check" 'Lot de numéros incohérent'
+    db -c "UPDATE manufacturer_serial_numbers SET internal_only=true, serial_number_int=-1 WHERE manufacturer_id=$target"
+    refuse "$check" 'Lot de numéros incohérent'
+    db -c "UPDATE manufacturer_serial_numbers SET serial_number=serial_number WHERE manufacturer_id=$target"
+    refuse "$undo" 'confirm=oui'
+    refuse "$serial_migration/99_rollback.sql" 'rollback_serials.sql' -v confirm=oui
+    script "$undo" -v confirm=oui
+    [[ $(db -c 'SELECT count(*) FROM manufacturer_serial_numbers') == 2 ]]
+    refuse "$serial_migration/99_rollback.sql" 'confirm=oui'
+    script "$serial_migration/99_rollback.sql" -v confirm=oui
+    script "$serial_migration/99_rollback.sql" -v confirm=oui
+    schema >"$dir/after"
+    diff -u "$dir/before" "$dir/after"
+    db -c 'COPY (SELECT * FROM manufacturer_serial_numbers ORDER BY id) TO STDOUT CSV HEADER' >"$dir/restored.csv"
+    diff -u "$dir/serials.csv" "$dir/restored.csv"
+    if [[ $actor == postgres ]]; then db -c 'DROP INDEX fixture_lookup'; fi
+    db -c "DELETE FROM manufacturer WHERE id=$target"
+}
+
 script tests/datation/fixture_schema.sql
 [[ $(db -c "SELECT normalized_name <> unaccent(company) FROM manufacturer WHERE company='Sélénia'") == t ]]
 schema > "$tmp/before"
@@ -171,6 +273,7 @@ for actor in fixture_owner postgres; do
     verify "$tmp/verify_ref_import.sql"
 
     test_facts
+    test_serials
 
     # Insertion au format de l'application avant D01.
     db -c "INSERT INTO manufacturer(company, normalized_name, status) VALUES ('Épreuve', 'Épreuve', 0)"
@@ -184,7 +287,11 @@ for actor in fixture_owner postgres; do
     target=$(db -c "SELECT id FROM manufacturer WHERE company='Néravie' AND originated_by='ref_2017'")
     [[ "$target" =~ ^[0-9]+$ ]]
     for table in pianomodel piano_images manufacturer_serial_numbers; do
-        db -c "INSERT INTO $table (manufacturer_id) VALUES ($target)"
+        if [[ $table == manufacturer_serial_numbers ]]; then
+            db -c "INSERT INTO manufacturer_serial_numbers (manufacturer_id, serial_number) VALUES ($target, 'FX-910000099')"
+        else
+            db -c "INSERT INTO $table (manufacturer_id) VALUES ($target)"
+        fi
         refuse "$undo" "id : $target" -v confirm=oui
         db -c "DELETE FROM $table WHERE manufacturer_id=$target"
     done
@@ -206,3 +313,4 @@ for actor in fixture_owner postgres; do
 done
 echo 'D01 PostgreSQL OK'
 echo 'D02 PostgreSQL OK'
+echo 'D03 PostgreSQL OK'
