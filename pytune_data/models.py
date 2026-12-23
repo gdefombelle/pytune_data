@@ -231,6 +231,7 @@ class PianoImage(Model):
 
     class Meta:
         table = "piano_images"
+
 class User(Model):
     id = fields.IntField(pk=True, autoincrement=True)
 
@@ -684,11 +685,23 @@ class DiagnosisNote(Model):
     # --- Analyse d'unisson (structure JSON venant du backend) ---
     unison = fields.JSONField(null=True)
 
+    # --- Référence audio source stockée dans MinIO / S3 ---
+    audio_object_key = fields.CharField(max_length=512, null=True)
+    audio_bucket = fields.CharField(max_length=128, null=True)
+    audio_format = fields.CharField(max_length=16, null=True)          # "wav", "npy", "npz"
+    audio_sample_rate = fields.IntField(null=True)
+    audio_num_samples = fields.IntField(null=True)
+    audio_duration_s = fields.FloatField(null=True)
+    audio_channels = fields.IntField(null=True)
+
+    # Métadonnées complémentaires de capture / debug
+    audio_meta = fields.JSONField(null=True)
+
     created_at = fields.DatetimeField(auto_now_add=True, timezone=True)
 
     class Meta:
         table = "diagnosis_note"
-
+        
 class TuningSession(Model):
     id = fields.IntField(pk=True)
     user = fields.ForeignKeyField("models.User", related_name="tuning_sessions", on_delete=fields.CASCADE)
@@ -974,6 +987,7 @@ class ForSaleListing(Model):
 
     def __str__(self):
         return f"ForSaleListing(id={self.id}, piano={self.pianomodel_user_id})"
+
 class MarketplaceLead(Model):
 
     id = fields.UUIDField(
@@ -1156,8 +1170,8 @@ class Contact(Model):
         if self.email:
             return f"Contact(id={self.id}, email={self.email})"
         return f"Contact(id={self.id})"
-
-
+    
+   
 #===========================
 # ----- TEMPERAMENTS -----
 #===========================
@@ -1367,3 +1381,5 @@ class UserTemperamentNoteOffset(Model):
 
     def __str__(self) -> str:
         return f"{self.note_index}:{self.note_name} = {self.offset_cents}"
+    
+

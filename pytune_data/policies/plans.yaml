@@ -7,6 +7,7 @@ plans:
       pianos: 1
       photos_per_piano: 4
       diagnostics_per_month: unlimited
+      active_users: 1
     features:
       pwa: true
       pytuner: true
@@ -22,6 +23,7 @@ plans:
       yearly: 25
     quotas:
       pianos: 1
+      active_users: 1
     features:
       pytuner: true
       pdf_reports: true
@@ -32,6 +34,7 @@ plans:
     role: individual
     quotas:
       pianos: 3
+      active_users: 1
     features:
       pytuner: true
       pdf_reports: premium
@@ -50,6 +53,7 @@ plans:
       pianos: 3
       clients: 0
       received_leads_per_month: 0
+      active_users: 1
     features:
       ai_identification: true
       pytuner: true
@@ -70,6 +74,7 @@ plans:
       pianos: unlimited
       clients: unlimited
       received_leads_per_month: unlimited
+      active_users: 1
     features:
       ai_identification: true
       pytuner: true
@@ -83,6 +88,8 @@ plans:
     role: professional
     price:
       monthly: 19
+    quotas:
+      active_users: 3
     features:
       white_label: true
       team_access: true
@@ -97,6 +104,8 @@ plans:
     label: Faith & Harmony
     role: org
     price: free_upon_approval
+    quotas:
+      active_users: 3
     features:
       ads: false
       unlimited_pianos: true
@@ -105,6 +114,8 @@ plans:
     label: Enterprise
     role: partner
     pricing: custom
+    quotas:
+      active_users: unlimited
     features:
       api: unlimited
       white_label: true

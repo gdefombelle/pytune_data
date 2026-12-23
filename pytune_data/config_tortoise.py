@@ -26,6 +26,7 @@ def get_orm_connection():
                 "models": [
                     "pytune_data.models",
                     "pytune_chat.models",  # 👈 ajoute cette ligne
+                    "pytune_data.models_dir.organization",
                 ],
                 "default_connection": "default",
             }
